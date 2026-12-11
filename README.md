@@ -1,0 +1,134 @@
+# NemesIIS Remediate
+
+Check an IIS host for the NemesIIS fix (**CVE-2026-142748**) and, if you ask it to, download and install the right Microsoft update.
+
+This is the follow-up to [offseq/nemesiis-check](https://github.com/offseq/nemesiis-check). That toolkit finds exposed and unpatched hosts. This script patches them. It uses the same fixed-build baseline ([Fixed builds](https://github.com/offseq/nemesiis-check#fixed-builds)).
+
+> **Run without `-Install` first.** With no switches the script only audits and changes nothing. Add `-Install -WhatIf` to see which packages it would install.
+
+## What it does
+
+1. Checks whether IIS is installed (the `W3SVC` service key). If it isn't, the script reports `NO_IIS` and stops.
+2. Finds every copy of `System.Web.dll` in `Microsoft.NET\Framework*` and the global assembly caches, then compares each version with the fixed build for that Windows build.
+3. Reads the Windows servicing restart flags (`RebootPending`, `PackagesPending`, `RebootRequired`).
+4. With `-Install` and at least one copy below the fixed build:
+   - picks the package for the OS build and .NET release (see [Supported builds](#supported-builds)) and skips any KB that's already installed
+   - checks free disk space
+   - downloads each `.msu` from Microsoft over HTTPS and confirms its size and SHA-1 match the pinned values. Interrupted downloads resume, with up to 3 attempts. If the pinned URL fails, the script looks the same file up in the Microsoft Update Catalog.
+   - installs with `wusa.exe /quiet /norestart`. If that fails, it extracts the CAB when needed and falls back to `DISM /Online /Add-Package`.
+   - checks the host again and reports whether the files now meet the baseline
+5. Optionally writes the verdict to a NinjaOne device custom field and schedules a restart.
+6. Prints one compressed JSON summary and exits with a meaningful code.
+
+A machine-wide mutex stops two installation jobs from running at the same time.
+
+## Requirements
+
+- Windows PowerShell 5.1, **native 64-bit** (not the 32-bit host on a 64-bit OS)
+- Local administrator or SYSTEM to install (auditing works with less, but SYSTEM is recommended)
+- HTTPS access to `catalog.s.download.windowsupdate.com`, `catalog.sf.dl.delivery.mp.microsoft.com` and `www.catalog.update.microsoft.com`
+- Free space: about twice the largest package plus 2 GB on the cache drive, and the largest package plus 2 GB on the system drive. The Server 2016 cumulative update is about 1.7 GB.
+
+## Usage
+
+```powershell
+# Audit only
+.\Install-NemesIisPatch.ps1
+
+# Preview the install plan. Nothing is downloaded or changed.
+.\Install-NemesIisPatch.ps1 -Install -WhatIf
+
+# Install, no restart
+.\Install-NemesIisPatch.ps1 -Install
+
+# Install and restart 5 minutes later if Windows needs it
+.\Install-NemesIisPatch.ps1 -Install -AllowReboot -RebootDelaySeconds 300
+
+# NinjaOne: also write the verdict to a device Text field
+.\Install-NemesIisPatch.ps1 -Install -CustomFieldName nemesIisVerdict
+```
+
+### Running from an RMM
+
+The script is one self-contained file, so you can paste it into NinjaOne or any other RMM as-is. Run it as SYSTEM, in 64-bit PowerShell. `-CustomFieldName` only works in NinjaOne; leave it out anywhere else.
+
+### Fleet
+
+```powershell
+Invoke-Command -ComputerName (Get-Content hosts.txt) -FilePath .\Install-NemesIisPatch.ps1 |
+    ConvertFrom-Json |
+    Select-Object ComputerName, VerdictBefore, Verdict, Result, RebootRequired, ExitCode |
+    Export-Csv nemesiis-remediate.csv -NoTypeInformation
+```
+
+This audits only. To install across a fleet, deploy through your RMM or a scheduled task running as SYSTEM with `-Install`. That avoids remoting time limits during long installs.
+
+## Parameters
+
+| Parameter | Default | Description |
+|---|---|---|
+| `-Install` | off | Download and install the applicable packages when a below-baseline file is found. |
+| `-WhatIf` | off | Use with `-Install` to preview. Nothing is downloaded, installed, cached, restarted or written. |
+| `-AllowReboot` | off | Schedule a restart only after a successful install that needs one. Requires `-Install`. |
+| `-RebootDelaySeconds` | `120` | Restart delay, 60–3600. |
+| `-IgnorePendingReboot` | off | Install even when Windows already has a restart pending. By default the script exits with code 2 instead. |
+| `-Cu2016` | `Dec8` | Server 2016 / Windows 10 1607 only. `Dec8` = KB5134786, `Latest` = December 10 out-of-band KB5143581. |
+| `-ResolveFromCatalog` | off | Look up the download link in the Microsoft Update Catalog first instead of trying the pinned URL first. |
+| `-DownloadDir` | `%ProgramFiles%\NemesIIS-Fix\Downloads` | Local package cache. Use a folder only administrators can write to. |
+| `-DownloadTimeoutMinutes` | `120` | Time budget per package download. |
+| `-InstallTimeoutMinutes` | `120` | Time budget per installer run. |
+| `-KeepFiles` | off | Keep `.msu` files after they install. |
+| `-CustomFieldName` | — | NinjaOne device Text field to receive the verdict. |
+
+## Supported builds
+
+Every build in the baseline can be **audited**. **Automatic install** is limited to x64 builds whose packages are pinned in the script:
+
+| Windows build | OS | Packages |
+|---|---|---|
+| 14393 | Server 2016 / Windows 10 1607 | KB5137295 (.NET 4.8), plus SSU KB5134638 and CU KB5134786 or KB5143581 for the 2.0 / 4.6–4.7 branches |
+| 17763 | Server 2019 / Windows 10 1809 | KB5137289 (.NET 4.8) or KB5137290 (4.6.2–4.7.2) |
+| 19045 | Windows 10 22H2 | KB5137285 (.NET 4.8.1) or KB5137288 (4.8) |
+| 26100, 26200 | Server 2025 / Windows 11 24H2, 25H2 | KB5137282 (.NET 4.8.1) |
+
+Other builds, including Server 2022 (20348), report `UNSUPPORTED_OS` (exit 3) when `-Install` is used. Patch those through Windows Update or WSUS.
+
+## Output
+
+One JSON object on stdout, for example:
+
+```json
+{"Script":"Install-NemesIisPatch","ComputerName":"WEB01","Cve":"CVE-2026-142748","Result":"INSTALLED_REBOOT_REQUIRED",
+ "VerdictBefore":"BELOW_FIXED_BUILD","Verdict":"RESTART_PENDING","WindowsBuild":17763,"Planned":["KB5137289"],
+ "Installed":[{"Kb":"KB5137289","Method":"WUSA","ExitCode":3010}],"RebootRequired":true,"ExitCode":0, "...": "..."}
+```
+
+**Verdict** (state of the files on disk): `PATCHED_ON_DISK`, `RESTART_PENDING`, `BELOW_FIXED_BUILD`, `REVIEW_BASELINE` (version not in the baseline), `NO_IIS`, `UNKNOWN`.
+
+**Result** (what the run did): `FIXED`, `INSTALLED_REBOOT_REQUIRED`, `ALREADY_FIXED`, `AUDIT_COMPLETE`, `WHATIF`, `NO_APPLICABLE_PACKAGE`, `SKIPPED_REBOOT_PENDING`, `DOWNLOAD_FAILED`, `INSTALL_FAILED`, `VERIFICATION_FAILED`, `INSUFFICIENT_DISK_SPACE`, `UNSUPPORTED_OS`, `UNSUPPORTED_ARCHITECTURE`, `ALREADY_RUNNING`, `SCAN_FAILED`, `ERROR`.
+
+### Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | Audit, preview or verified install finished, or the install succeeded and is waiting for a restart |
+| 1 | Scan, verification, install or custom field write failed |
+| 2 | A restart was already pending, so the install was blocked |
+| 3 | Unsupported OS or architecture for install |
+| 4 | Not enough disk space |
+| 5 | Download failed |
+| 6 | Another installation job is running |
+
+## Safety notes
+
+- Packages come only from Microsoft hosts. Each file must match its pinned size and SHA-1 before it's installed, and Windows servicing also checks Microsoft's signature.
+- The script never restarts the host unless you pass `-AllowReboot`.
+- Test on a non-production host first. Installing a cumulative update on Server 2016 can take a long time.
+
+## Related
+
+- [offseq/nemesiis-check](https://github.com/offseq/nemesiis-check): detection, external exposure scan and log hunting for NemesIIS
+
+## License
+
+[MIT](LICENSE)

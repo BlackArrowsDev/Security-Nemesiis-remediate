@@ -1,0 +1,5 @@
+*.msu
+*.cab
+Downloads/
+.DS_Store
+Thumbs.db

@@ -107,6 +107,8 @@ One JSON object on stdout, for example:
 
 **Result** (what the run did): `FIXED`, `INSTALLED_REBOOT_REQUIRED`, `ALREADY_FIXED`, `AUDIT_COMPLETE`, `WHATIF`, `NO_APPLICABLE_PACKAGE`, `SKIPPED_REBOOT_PENDING`, `DOWNLOAD_FAILED`, `INSTALL_FAILED`, `VERIFICATION_FAILED`, `INSUFFICIENT_DISK_SPACE`, `UNSUPPORTED_OS`, `UNSUPPORTED_ARCHITECTURE`, `ALREADY_RUNNING`, `SCAN_FAILED`, `ERROR`.
 
+If Windows declines a package as not applicable (WUSA `0x80240017`), the script lists it in `NotApplicable` and moves on to the next package instead of failing. The post-install scan then decides the result. If every planned package is declined, the result is `NO_APPLICABLE_PACKAGE` (exit 1).
+
 ### Exit codes
 
 | Code | Meaning |

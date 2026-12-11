@@ -565,6 +565,16 @@ function Invoke-NemesIisPatch {
         # Keep the mutex while servicing, verification and field publishing run.
         $Summary.ServicingAttempted = $true
         $receipt = Install-NemesIisPackage -Kb $kb -Path $path -WindowsDirectory $WindowsDirectory -WindowsBuild $Summary.WindowsBuild -TimeoutMinutes $InstallTimeoutMinutes
+        if ($receipt.ExitCode.ToString('X8') -eq '80240017') {
+            # WU_E_NOT_APPLICABLE: Windows declined the package for this device. Record it and move on;
+            # the post-install scan decides whether the files now meet the baseline.
+            Write-Warning "[WARN] Windows reports $kb is not applicable to this device. Skipping it."
+            $Summary.NotApplicable += $kb
+            if (-not $KeepFiles) {
+                Remove-Item -LiteralPath $path -Force -Confirm:$false -ErrorAction SilentlyContinue
+            }
+            continue
+        }
         $Summary.Installed += $receipt
         if ($receipt.ExitCode -notin $successCodes) {
             $Summary.Result = 'INSTALL_FAILED'
@@ -574,6 +584,13 @@ function Invoke-NemesIisPatch {
         if (-not $KeepFiles) {
             Remove-Item -LiteralPath $path -Force -Confirm:$false -ErrorAction SilentlyContinue
         }
+    }
+    if ($Summary.Installed.Count -eq 0) {
+        # Every planned package was declined as not applicable, so nothing changed on disk.
+        $Summary.Result = 'NO_APPLICABLE_PACKAGE'
+        $Summary.ExitCode = 1
+        Write-Warning '[WARN] Windows declined every planned package as not applicable. Review the file evidence and servicing state.'
+        return
     }
     $Summary.Result = 'SERVICING_COMPLETE'
 }
@@ -605,6 +622,7 @@ $summary = [ordered] @{
     SystemWebAfter = @()
     Planned = @()
     Skipped = @()
+    NotApplicable = @()
     Installed = @()
     ServicingAttempted = $false
     RebootRequired = $false

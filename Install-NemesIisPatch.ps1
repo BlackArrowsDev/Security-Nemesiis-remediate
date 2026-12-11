@@ -4,9 +4,12 @@
 Check and install the applicable NemesIIS System.Web patch on a local IIS host.
 
 .DESCRIPTION
-Run this standalone script as NinjaOne SYSTEM in native x64 Windows PowerShell.
+Run this standalone script as SYSTEM in native x64 Windows PowerShell. Started
+from 32-bit PowerShell on 64-bit Windows (common with RMM agents), it relaunches
+itself in native PowerShell with the same parameters.
 It checks IIS registration, System.Web.dll in the Framework folders and global
-assembly caches, and Windows servicing restart flags. By default, a confirmed
+assembly caches, the System.Web loaded by running IIS worker processes, and
+Windows servicing restart flags. By default, a confirmed
 below-baseline finding triggers a download of the applicable pinned Microsoft
 packages and Windows servicing immediately in the same job. It scans again
 after attempted servicing and writes one compact JSON summary.
@@ -103,6 +106,25 @@ param(
     [switch] $KeepFiles
 )
 
+# 32-bit hosts see redirected registry keys and system folders: relaunch in native PowerShell.
+if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess -and $PSCommandPath) {
+    $nativePowerShell = Join-Path $env:WINDIR 'sysnative\WindowsPowerShell\v1.0\powershell.exe'
+    if (Test-Path -LiteralPath $nativePowerShell) {
+        $forward = foreach ($parameter in $PSBoundParameters.GetEnumerator()) {
+            if ($parameter.Value -is [switch]) {
+                '-{0}:${1}' -f $parameter.Key, ([bool] $parameter.Value).ToString().ToLowerInvariant()
+            }
+            else {
+                "-{0} '{1}'" -f $parameter.Key, ("$($parameter.Value)" -replace "'", "''")
+            }
+        }
+        $command = "& '{0}' {1}; exit `$LASTEXITCODE" -f ($PSCommandPath -replace "'", "''"), ($forward -join ' ')
+        $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
+        & $nativePowerShell -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $encoded
+        exit $LASTEXITCODE
+    }
+}
+
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $successCodes = 0, 3010, 2359302
@@ -156,7 +178,8 @@ function Get-NemesIisFixedVersion {
         { $_ -in 19044, 19045, 20348 } {
             @{ Clr2 = '2.0.50727.9192'; Net48 = '4.8.4813.0'; Net481 = '4.8.9366.0' }
         }
-        { $_ -in 22631, 26100, 26200, 28000 } {
+        # Windows 11 23H2 (22631) has no row: MSRC revision 2 (2026-12-09) withdrew its fix.
+        { $_ -in 26100, 26200, 28000 } {
             @{ Clr2 = '2.0.50727.9192'; Net481 = '4.8.9366.0' }
         }
         26300 { @{ Clr2 = '2.0.50727.9192'; Net481 = '4.8.10011.0' } }
@@ -212,10 +235,50 @@ function Get-SystemWebFile {
     }
 }
 
+function Get-LoadedSystemWeb {
+    # Running IIS workers keep the old System.Web mapped until the app pool recycles or the host restarts.
+    param([string] $WindowsDirectory, [int] $WindowsBuild)
+
+    $wowPowerShell = Join-Path $WindowsDirectory 'SysWOW64\WindowsPowerShell\v1.0\powershell.exe'
+    foreach ($process in @(Get-Process -Name w3wp -ErrorAction SilentlyContinue)) {
+        try {
+            $files = @($process.Modules | ForEach-Object FileName)
+            # A 64-bit process does not list the managed modules of a 32-bit worker: ask 32-bit PowerShell.
+            if ($process.Path -like '*\SysWOW64\*' -and -not ($files -match '\\System\.Web(\.ni)?\.dll$')) {
+                $files = @(& $wowPowerShell -NoProfile -NonInteractive -Command "(Get-Process -Id $($process.Id) -ErrorAction Stop).Modules.FileName")
+            }
+            # Without access the module list is empty rather than an error.
+            if (-not $files) { throw 'The module list is empty.' }
+            foreach ($file in @($files -match '\\System\.Web(\.ni)?\.dll$')) {
+                $info = (Get-Item -LiteralPath $file).VersionInfo
+                $version = [version]::new($info.FileMajorPart, $info.FileMinorPart, $info.FileBuildPart, $info.FilePrivatePart)
+                $minimum = Get-NemesIisFixedVersion -WindowsBuild $WindowsBuild -FileVersion $version
+                [pscustomobject] [ordered] @{
+                    Pid = $process.Id
+                    Path = $file
+                    Version = $version.ToString()
+                    FixedVersion = if ($minimum) { $minimum.ToString() } else { $null }
+                    Status = if (-not $minimum) { 'ReviewBaseline' } elseif ($version -lt $minimum) { 'BelowFixedBuild' } else { 'MeetsFixedBuild' }
+                }
+            }
+        }
+        catch {
+            Write-Verbose "Could not read the modules of w3wp $($process.Id). $($_.Exception.Message)"
+            [pscustomobject] [ordered] @{ Pid = $process.Id; Path = $null; Version = $null; FixedVersion = $null; Status = 'Unreadable' }
+        }
+    }
+}
+
+function Test-StaleWorker {
+    param([object[]] $LoadedSystemWeb)
+    @($LoadedSystemWeb | Where-Object { $_ -and $_.Status -eq 'BelowFixedBuild' }).Count -gt 0
+}
+
 function Get-NemesIisVerdict {
     param(
         [object[]] $SystemWeb,
-        [bool] $RestartPending
+        [bool] $RestartPending,
+        [object[]] $LoadedSystemWeb
     )
 
     $statuses = @($SystemWeb | ForEach-Object { $_.Status })
@@ -228,7 +291,8 @@ function Get-NemesIisVerdict {
     if ($statuses -contains 'ReviewBaseline') {
         return 'REVIEW_BASELINE'
     }
-    if ($RestartPending) {
+    # Patched on disk, but a restart is pending or a running worker still has an old System.Web loaded.
+    if ($RestartPending -or (Test-StaleWorker $LoadedSystemWeb)) {
         return 'RESTART_PENDING'
     }
     'PATCHED_ON_DISK'
@@ -632,6 +696,8 @@ $summary = [ordered] @{
     RestartFlagsAfter = @()
     SystemWebBefore = @()
     SystemWebAfter = @()
+    LoadedSystemWebBefore = @()
+    LoadedSystemWebAfter = @()
     Planned = @()
     Skipped = @()
     NotApplicable = @()
@@ -689,9 +755,11 @@ try {
         if ($summary.WindowsBuild -le 0) { throw 'The Windows build number is unavailable.' }
         $summary.RestartFlagsBefore = @(Get-ServicingRestartFlag)
         $summary.SystemWebBefore = @(Get-NemesIisEvidence -WindowsDirectory $windowsDirectory -WindowsBuild $summary.WindowsBuild)
-        $summary.Verdict = Get-NemesIisVerdict -SystemWeb $summary.SystemWebBefore -RestartPending ($summary.RestartFlagsBefore.Count -gt 0)
+        $summary.LoadedSystemWebBefore = @(Get-LoadedSystemWeb -WindowsDirectory $windowsDirectory -WindowsBuild $summary.WindowsBuild)
+        $summary.Verdict = Get-NemesIisVerdict -SystemWeb $summary.SystemWebBefore -RestartPending ($summary.RestartFlagsBefore.Count -gt 0) -LoadedSystemWeb $summary.LoadedSystemWebBefore
         $summary.VerdictBefore = $summary.Verdict
-        $summary.RebootRequired = $summary.RestartFlagsBefore.Count -gt 0
+        # Stale workers only count once the files on disk are fixed, so they never block an install.
+        $summary.RebootRequired = $summary.RestartFlagsBefore.Count -gt 0 -or $summary.Verdict -eq 'RESTART_PENDING'
         Write-Information -InformationAction Continue "[INFO] Windows build $($summary.WindowsBuild), $($summary.SystemWebBefore.Count) System.Web copies checked, verdict $($summary.Verdict)."
 
         switch ($summary.Verdict) {
@@ -800,9 +868,12 @@ finally {
             $summary.Verdict = 'UNKNOWN'
             try {
                 $summary.RestartFlagsAfter = @(Get-ServicingRestartFlag)
-                $summary.RebootRequired = ($summary.RestartFlagsAfter.Count -gt 0) -or @($summary.Installed | Where-Object ExitCode -EQ 3010).Count -gt 0
                 $summary.SystemWebAfter = @(Get-NemesIisEvidence -WindowsDirectory $windowsDirectory -WindowsBuild $summary.WindowsBuild)
-                $summary.Verdict = Get-NemesIisVerdict -SystemWeb $summary.SystemWebAfter -RestartPending $summary.RebootRequired
+                $summary.LoadedSystemWebAfter = @(Get-LoadedSystemWeb -WindowsDirectory $windowsDirectory -WindowsBuild $summary.WindowsBuild)
+                $summary.RebootRequired = ($summary.RestartFlagsAfter.Count -gt 0) -or
+                    @($summary.Installed | Where-Object ExitCode -EQ 3010).Count -gt 0 -or
+                    (Test-StaleWorker $summary.LoadedSystemWebAfter)
+                $summary.Verdict = Get-NemesIisVerdict -SystemWeb $summary.SystemWebAfter -RestartPending $summary.RebootRequired -LoadedSystemWeb $summary.LoadedSystemWebAfter
             }
             catch {
                 Write-Warning "[WARN] Post-install scan failed. $($_.Exception.Message)"

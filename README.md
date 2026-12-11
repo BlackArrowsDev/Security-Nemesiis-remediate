@@ -16,21 +16,22 @@ This is the follow-up to [offseq/nemesiis-check](https://github.com/offseq/nemes
 
 1. Checks whether IIS is installed (the `W3SVC` service key). If it isn't, the script reports `NO_IIS` and stops.
 2. Finds every copy of `System.Web.dll` in `Microsoft.NET\Framework*` and the global assembly caches, then compares each version with the fixed build for that Windows build.
-3. Reads the Windows servicing restart flags (`RebootPending`, `PackagesPending`, `RebootRequired`).
-4. If at least one copy is below the fixed build (and you didn't pass `-AuditOnly`):
+3. Checks which `System.Web` each running IIS worker (`w3wp.exe`) has loaded. A worker started before the patch keeps the old, vulnerable copy in memory until its app pool recycles or the host restarts, even when the file on disk is fixed.
+4. Reads the Windows servicing restart flags (`RebootPending`, `PackagesPending`, `RebootRequired`).
+5. If at least one copy is below the fixed build (and you didn't pass `-AuditOnly`):
    - picks the package for the OS build and .NET release (see [Supported builds](#supported-builds)) and skips any KB that's already installed
    - checks free disk space
    - downloads each `.msu` from Microsoft over HTTPS and confirms its size and SHA-1 match the pinned values. Interrupted downloads resume, with up to 3 attempts. If the pinned URL fails, the script looks the same file up in the Microsoft Update Catalog.
    - installs with `wusa.exe /quiet /norestart`. If that fails, it extracts the CAB when needed and falls back to `DISM /Online /Add-Package`.
-   - checks the host again and reports whether the files now meet the baseline
-5. Optionally writes the verdict to a NinjaOne device custom field and schedules a restart.
-6. Prints one compressed JSON summary and exits with a meaningful code.
+   - checks the files and running workers again and reports whether the host now meets the baseline
+6. Optionally writes the verdict to a NinjaOne device custom field and schedules a restart.
+7. Prints one compressed JSON summary and exits with a meaningful code.
 
 A machine-wide mutex stops two installation jobs from running at the same time.
 
 ## Requirements
 
-- Windows PowerShell 5.1, **native 64-bit** (not the 32-bit host on a 64-bit OS)
+- Windows PowerShell 5.1, native 64-bit. If an RMM agent starts it in 32-bit PowerShell, the script relaunches itself in 64-bit PowerShell with the same parameters.
 - Local administrator or SYSTEM to install (auditing works with less, but SYSTEM is recommended)
 - HTTPS access to `catalog.s.download.windowsupdate.com`, `catalog.sf.dl.delivery.mp.microsoft.com` and `www.catalog.update.microsoft.com`
 - Free space: about twice the largest package plus 2 GB on the cache drive, and the largest package plus 2 GB on the system drive. The Server 2016 cumulative update is about 1.7 GB.
@@ -100,6 +101,8 @@ Every build in the baseline can be **audited**. **Automatic install** is limited
 
 Other builds, including Server 2022 (20348), report `UNSUPPORTED_OS` (exit 3) when they need the fix and you didn't pass `-AuditOnly`. Patch those through Windows Update or WSUS.
 
+Windows 11 23H2 (22631) reports `REVIEW_BASELINE`: Microsoft withdrew its fix in MSRC revision 2 (2026-12-09), so there's no fixed build to compare against.
+
 ## Output
 
 One JSON object on stdout, for example:
@@ -110,7 +113,9 @@ One JSON object on stdout, for example:
  "Installed":[{"Kb":"KB5137289","Method":"WUSA","ExitCode":3010}],"RebootRequired":true,"ExitCode":0, "...": "..."}
 ```
 
-**Verdict** (state of the files on disk): `PATCHED_ON_DISK`, `RESTART_PENDING`, `BELOW_FIXED_BUILD`, `REVIEW_BASELINE` (version not in the baseline), `NO_IIS`, `UNKNOWN`.
+**Verdict** (state of the host): `PATCHED_ON_DISK`, `RESTART_PENDING` (files fixed, but a restart is pending or a running IIS worker still has the old `System.Web` loaded; recycle the app pools or restart), `BELOW_FIXED_BUILD`, `REVIEW_BASELINE` (no fixed build for this version or OS), `NO_IIS`, `UNKNOWN`.
+
+`LoadedSystemWebBefore` / `LoadedSystemWebAfter` list each worker's loaded `System.Web` with its status. A worker the script can't read is listed as `Unreadable` but doesn't change the verdict.
 
 **Result** (what the run did): `FIXED`, `INSTALLED_REBOOT_REQUIRED`, `ALREADY_FIXED`, `AUDIT_COMPLETE`, `WHATIF`, `NO_APPLICABLE_PACKAGE`, `SKIPPED_REBOOT_PENDING`, `DOWNLOAD_FAILED`, `INSTALL_FAILED`, `VERIFICATION_FAILED`, `INSUFFICIENT_DISK_SPACE`, `UNSUPPORTED_OS`, `UNSUPPORTED_ARCHITECTURE`, `ALREADY_RUNNING`, `SCAN_FAILED`, `ERROR`.
 
@@ -138,6 +143,10 @@ If Windows declines a package as not applicable (WUSA `0x80240017`), the script 
 ## Related
 
 - [offseq/nemesiis-check](https://github.com/offseq/nemesiis-check): detection, external exposure scan and log hunting for NemesIIS
+
+## Credits
+
+The fixed-build baseline comes from [offseq/nemesiis-check](https://github.com/offseq/nemesiis-check) (MIT). The running-worker check, 32-bit relaunch and Windows 11 23H2 handling are adapted from the NinjaOne port of `Check-NemesIIS.ps1` (v1.3) by Robert at NinjaOne and David Szpunar.
 
 ## License
 

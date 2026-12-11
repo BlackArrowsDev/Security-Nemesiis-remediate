@@ -1,17 +1,23 @@
 # NemesIIS Remediate
 
-Check an IIS host for the NemesIIS fix (**CVE-2026-142748**) and, if you ask it to, download and install the right Microsoft update.
+Check an IIS host for the NemesIIS fix (**CVE-2026-142748**) and download and install the right Microsoft update if it's missing.
 
 This is the follow-up to [offseq/nemesiis-check](https://github.com/offseq/nemesiis-check). That toolkit finds exposed and unpatched hosts. This script patches them. It uses the same fixed-build baseline ([Fixed builds](https://github.com/offseq/nemesiis-check#fixed-builds)).
 
-> **Run without `-Install` first.** With no switches the script only audits and changes nothing. Add `-Install -WhatIf` to see which packages it would install.
+> [!WARNING]
+> **This script installs updates by default.** If the host is missing the fix, running it with no switches downloads and installs the Microsoft update.
+>
+> - **Audit only:** `.\Install-NemesIisPatch.ps1 -AuditOnly`. Nothing is downloaded or installed.
+> - **Preview the install:** `.\Install-NemesIisPatch.ps1 -WhatIf`. Shows which packages it would install without changing anything.
+>
+> It never restarts the host unless you also pass `-AllowReboot`.
 
 ## What it does
 
 1. Checks whether IIS is installed (the `W3SVC` service key). If it isn't, the script reports `NO_IIS` and stops.
 2. Finds every copy of `System.Web.dll` in `Microsoft.NET\Framework*` and the global assembly caches, then compares each version with the fixed build for that Windows build.
 3. Reads the Windows servicing restart flags (`RebootPending`, `PackagesPending`, `RebootRequired`).
-4. With `-Install` and at least one copy below the fixed build:
+4. If at least one copy is below the fixed build (and you didn't pass `-AuditOnly`):
    - picks the package for the OS build and .NET release (see [Supported builds](#supported-builds)) and skips any KB that's already installed
    - checks free disk space
    - downloads each `.msu` from Microsoft over HTTPS and confirms its size and SHA-1 match the pinned values. Interrupted downloads resume, with up to 3 attempts. If the pinned URL fails, the script looks the same file up in the Microsoft Update Catalog.
@@ -32,25 +38,25 @@ A machine-wide mutex stops two installation jobs from running at the same time.
 ## Usage
 
 ```powershell
-# Audit only
-.\Install-NemesIisPatch.ps1
+# Audit only. Nothing is downloaded or installed.
+.\Install-NemesIisPatch.ps1 -AuditOnly
 
 # Preview the install plan. Nothing is downloaded or changed.
-.\Install-NemesIisPatch.ps1 -Install -WhatIf
+.\Install-NemesIisPatch.ps1 -WhatIf
 
-# Install, no restart
-.\Install-NemesIisPatch.ps1 -Install
+# Check and install, no restart (the default)
+.\Install-NemesIisPatch.ps1
 
 # Install and restart 5 minutes later if Windows needs it
-.\Install-NemesIisPatch.ps1 -Install -AllowReboot -RebootDelaySeconds 300
+.\Install-NemesIisPatch.ps1 -AllowReboot -RebootDelaySeconds 300
 
 # NinjaOne: also write the verdict to a device Text field
-.\Install-NemesIisPatch.ps1 -Install -CustomFieldName nemesIisVerdict
+.\Install-NemesIisPatch.ps1 -CustomFieldName nemesIisVerdict
 ```
 
 ### Running from an RMM
 
-The script is one self-contained file, so you can paste it into NinjaOne or any other RMM as-is. Run it as SYSTEM, in 64-bit PowerShell. `-CustomFieldName` only works in NinjaOne; leave it out anywhere else.
+The script is one self-contained file, so you can paste it into NinjaOne or any other RMM as-is. Run it as SYSTEM, in 64-bit PowerShell. Add `-AuditOnly` to the script parameters for a report-only job. `-CustomFieldName` only works in NinjaOne; leave it out anywhere else.
 
 ### Fleet
 
@@ -61,15 +67,16 @@ Invoke-Command -ComputerName (Get-Content hosts.txt) -FilePath .\Install-NemesIi
     Export-Csv nemesiis-remediate.csv -NoTypeInformation
 ```
 
-This audits only. To install across a fleet, deploy through your RMM or a scheduled task running as SYSTEM with `-Install`. That avoids remoting time limits during long installs.
+**This installs on every listed host that needs the fix.** `-FilePath` can't pass switches by name, so for a fleet-wide audit-only run, use your RMM with `-AuditOnly` instead. For fleet installs, an RMM or a scheduled task running as SYSTEM also avoids remoting time limits during long installs.
 
 ## Parameters
 
 | Parameter | Default | Description |
 |---|---|---|
-| `-Install` | off | Download and install the applicable packages when a below-baseline file is found. |
-| `-WhatIf` | off | Use with `-Install` to preview. Nothing is downloaded, installed, cached, restarted or written. |
-| `-AllowReboot` | off | Schedule a restart only after a successful install that needs one. Requires `-Install`. |
+| `-AuditOnly` | off | **Check only.** Nothing is downloaded or installed. Overrides `-Install`. A `-CustomFieldName` you pass is still written. |
+| `-Install` | on | Install applicable packages when a below-baseline file is found. On by default; kept so older jobs that pass `-Install` still work. `-Install:$false` also means audit only. |
+| `-WhatIf` | off | Preview the install plan. Nothing is downloaded, installed, cached, restarted or written. |
+| `-AllowReboot` | off | Schedule a restart only after a successful install that needs one. Can't be combined with `-AuditOnly`. |
 | `-RebootDelaySeconds` | `120` | Restart delay, 60–3600. |
 | `-IgnorePendingReboot` | off | Install even when Windows already has a restart pending. By default the script exits with code 2 instead. |
 | `-Cu2016` | `Dec8` | Server 2016 / Windows 10 1607 only. `Dec8` = KB5134786, `Latest` = December 10 out-of-band KB5143581. |
@@ -91,7 +98,7 @@ Every build in the baseline can be **audited**. **Automatic install** is limited
 | 19045 | Windows 10 22H2 | KB5137285 (.NET 4.8.1) or KB5137288 (4.8) |
 | 26100, 26200 | Server 2025 / Windows 11 24H2, 25H2 | KB5137282 (.NET 4.8.1) |
 
-Other builds, including Server 2022 (20348), report `UNSUPPORTED_OS` (exit 3) when `-Install` is used. Patch those through Windows Update or WSUS.
+Other builds, including Server 2022 (20348), report `UNSUPPORTED_OS` (exit 3) when they need the fix and you didn't pass `-AuditOnly`. Patch those through Windows Update or WSUS.
 
 ## Output
 
@@ -124,6 +131,7 @@ If Windows declines a package as not applicable (WUSA `0x80240017`), the script 
 ## Safety notes
 
 - Packages come only from Microsoft hosts. Each file must match its pinned size and SHA-1 before it's installed, and Windows servicing also checks Microsoft's signature.
+- The script installs by default. Use `-AuditOnly` for a check with no changes.
 - The script never restarts the host unless you pass `-AllowReboot`.
 - Test on a non-production host first. Installing a cumulative update on Server 2016 can take a long time.
 

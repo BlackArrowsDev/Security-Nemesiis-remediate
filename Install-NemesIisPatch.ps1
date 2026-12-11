@@ -1,15 +1,15 @@
 #requires -Version 5.1
 <#
 .SYNOPSIS
-Check and optionally install the NemesIIS System.Web patch on a local IIS host.
+Check and install the applicable NemesIIS System.Web patch on a local IIS host.
 
 .DESCRIPTION
 Run this standalone script as NinjaOne SYSTEM in native x64 Windows PowerShell.
 It checks IIS registration, System.Web.dll in the Framework folders and global
-assembly caches, and Windows servicing restart flags. With -Install and a
-confirmed below-baseline finding, it downloads the applicable pinned Microsoft
-packages and invokes Windows servicing immediately in the same job. It scans
-again after attempted servicing and writes one compact JSON summary.
+assembly caches, and Windows servicing restart flags. By default, a confirmed
+below-baseline finding triggers a download of the applicable pinned Microsoft
+packages and Windows servicing immediately in the same job. It scans again
+after attempted servicing and writes one compact JSON summary.
 
 Automatic installation uses a pinned package map for x64 builds 14393, 17763,
 19045, 26100 and 26200. Other recognized builds can still be audited. Uses
@@ -18,9 +18,13 @@ servicing tools. It requires local administrator or SYSTEM for installation.
 If used, the NinjaOne Text field requires Automation write access.
 
 .PARAMETER Install
-Download and install applicable packages when the scan finds a below-baseline
-file. Use with -WhatIf to preview the eligible packages without downloading,
-installing, creating a cache, restarting, or updating the NinjaOne field.
+Install applicable packages when the scan finds a below-baseline file. Enabled
+by default. Existing jobs that pass -Install can keep that switch. Use -WhatIf
+to preview the plan without downloads, servicing, restarts, or field updates.
+
+.PARAMETER AuditOnly
+Check local patch evidence without downloading or installing updates. Overrides
+-Install. An explicitly requested NinjaOne custom field can still be updated.
 
 .PARAMETER CustomFieldName
 Optional NinjaOne device Text field internal name. Submits the latest on-disk
@@ -31,7 +35,7 @@ Allow servicing when Windows already reports a pending restart.
 
 .PARAMETER AllowReboot
 Schedule a restart only after a successful servicing attempt that requires
-one. Disabled by default. Requires -Install.
+one. Disabled by default. Available in install mode.
 
 .PARAMETER RebootDelaySeconds
 Delay for an allowed restart. Defaults to 120 seconds.
@@ -58,10 +62,15 @@ Time budget per installer invocation. Defaults to 120 minutes.
 Keep verified .msu files after they have been accepted by Windows servicing.
 
 .EXAMPLE
-.\Install-NemesIisPatch.ps1 -Install -WhatIf
+.\Install-NemesIisPatch.ps1 -AuditOnly
+
+Audit only. Without -AuditOnly the script installs any missing update.
 
 .EXAMPLE
-.\Install-NemesIisPatch.ps1 -Install -CustomFieldName nemesIisVerdict
+.\Install-NemesIisPatch.ps1 -WhatIf
+
+.EXAMPLE
+.\Install-NemesIisPatch.ps1 -CustomFieldName nemesIisVerdict
 
 .NOTES
 Project: https://github.com/BlackArrowsDev/Security-Nemesiis-remediate
@@ -75,6 +84,7 @@ failure, and 6 a concurrent installation job.
 [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'Medium')]
 param(
     [switch] $Install,
+    [switch] $AuditOnly,
     [ValidatePattern('^[a-zA-Z][a-zA-Z0-9_]*$')]
     [string] $CustomFieldName,
     [switch] $IgnorePendingReboot,
@@ -601,13 +611,15 @@ function Test-NativeX64Process {
         $env:PROCESSOR_ARCHITEW6432 -ne 'ARM64'
 }
 
+# Keep honoring an explicit -Install:$false from existing jobs.
+$installRequested = -not $AuditOnly -and ($Install -or -not $PSBoundParameters.ContainsKey('Install'))
 $summary = [ordered] @{
     Script = 'Install-NemesIisPatch'
     ComputerName = [Environment]::MachineName
     TimestampUtc = [DateTime]::UtcNow.ToString('o')
     Cve = 'CVE-2026-142748'
     BaselineDate = '2026-12-08'
-    InstallRequested = [bool] $Install
+    InstallRequested = $installRequested
     WhatIf = [bool] $WhatIfPreference
     Result = 'UNKNOWN'
     Verdict = 'UNKNOWN'
@@ -632,7 +644,8 @@ $summary = [ordered] @{
     ExitCode = 0
 }
 
-Write-Information -InformationAction Continue "[INFO] Checking local IIS patch status on $($summary.ComputerName)."
+$mode = if (-not $installRequested) { 'Audit only' } elseif ($WhatIfPreference) { 'Install preview' } else { 'Check and install' }
+Write-Information -InformationAction Continue "[INFO] $mode on $($summary.ComputerName)."
 $mutex = $null
 $lockAcquired = $false
 try {
@@ -646,8 +659,8 @@ try {
         $summary.ExitCode = 3
         throw 'Use native 64-bit Windows PowerShell to read the correct registry and directories.'
     }
-    if ($AllowReboot -and -not $Install) {
-        throw 'Specify -Install with -AllowReboot.'
+    if ($AllowReboot -and -not $installRequested) {
+        throw '-AllowReboot requires install mode.'
     }
 
     $summary.IisInstalled = Test-Path -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\W3SVC'
@@ -657,7 +670,7 @@ try {
         $summary.Result = 'NO_IIS'
     }
     else {
-        if ($Install -and -not $WhatIfPreference) {
+        if ($installRequested -and -not $WhatIfPreference) {
             $created = $false
             # Machine-wide lock so two installation jobs cannot run together.
             $mutex = [Threading.Mutex]::new($true, 'Global\NemesIIS-Remediate-Install', [ref] $created)
@@ -688,7 +701,7 @@ try {
             }
             'BELOW_FIXED_BUILD' {
                 $summary.Result = 'AUDIT_COMPLETE'
-                if ($Install) {
+                if ($installRequested) {
                     if (-not (Test-NativeX64Process)) {
                         $summary.Result = 'UNSUPPORTED_ARCHITECTURE'
                         $summary.ExitCode = 3

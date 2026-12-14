@@ -242,7 +242,7 @@ function Get-LoadedSystemWeb {
     $wowPowerShell = Join-Path $WindowsDirectory 'SysWOW64\WindowsPowerShell\v1.0\powershell.exe'
     foreach ($process in @(Get-Process -Name w3wp -ErrorAction SilentlyContinue)) {
         try {
-            $files = @($process.Modules | ForEach-Object FileName)
+            $files = @($process.Modules | ForEach-Object { $_.FileName })
             # A 64-bit process does not list the managed modules of a 32-bit worker: ask 32-bit PowerShell.
             if ($process.Path -like '*\SysWOW64\*' -and -not ($files -match '\\System\.Web(\.ni)?\.dll$')) {
                 $files = @(& $wowPowerShell -NoProfile -NonInteractive -Command "(Get-Process -Id $($process.Id) -ErrorAction Stop).Modules.FileName")
@@ -396,7 +396,7 @@ function Get-NemesIisPackagePlan {
 
 function Get-InstalledKb {
     try {
-        Get-HotFix | ForEach-Object HotFixID
+        Get-HotFix | ForEach-Object { $_.HotFixID }
     }
     catch {
         Write-Verbose "Get-HotFix inventory unavailable. $($_.Exception.Message)"
